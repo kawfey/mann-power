@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mann telemetry</title>
+<style>
+  :root { color-scheme: light dark; --fg: #222; --mute: #777; --grid: #ddd; --line: #257de0; --alt: #d9480f; --night: rgba(0,0,0,.05); }
+  @media (prefers-color-scheme: dark) { :root { --fg: #ddd; --mute: #999; --grid: #333; --line: #4c9cf0; --alt: #f08c4c; --night: rgba(0,0,0,.45); } body { background: #1b1b1b; } }
+  body { font: 14px/1.4 system-ui, sans-serif; color: var(--fg); margin: 12px; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  #status { color: var(--mute); margin-bottom: 8px; }
+  .err { color: var(--alt); }
+  #controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
+  #controls input, #controls button { font: inherit; }
+  #readout { color: var(--mute); min-height: 1.4em; font-variant-numeric: tabular-nums; }
+  .chart { display: block; width: 100%; touch-action: pan-y; user-select: none; cursor: grab; }
+  .chart.dragging { cursor: grabbing; }
+  .chart text { fill: var(--mute); font-size: 11px; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; margin-top: 8px; }
+  td, th { padding: 1px 8px; text-align: right; border-bottom: 1px solid var(--grid); }
+  th { font-weight: normal; color: var(--mute); }
+  .hint { color: var(--mute); font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Mann telemetry</h1>
+<div id="status">loading…</div>
+<div id="controls">
+  From <input type="datetime-local" id="from"> to <input type="datetime-local" id="to">
+  <button data-span="86400">24h</button><button data-span="259200">3d</button><button data-span="604800">7d</button><button data-span="all">All</button>
+  <button id="zin" title="zoom in">+</button><button id="zout" title="zoom out">−</button><button id="zreset" title="show everything">reset</button>
+</div>
+<div class="hint">Drag to pan, Ctrl+wheel or pinch to zoom, Shift+wheel to pan, double-click to show everything.</div>
+<div id="readout"></div>
+<div id="charts"></div>
+<table id="tbl"></table>
+<script>
+const DATA = "https://raw.githubusercontent.com/kawfey/mann-power/data/data.json";
+const REF = "https://api.github.com/repos/kawfey/mann-power/git/ref/heads/data";
+const FORMAT = 2;
+const LINE_GAP = 2700;     // the line breaks across silences longer than this
+const MINSPAN = 1800;      // narrowest window, s
+const ML = 52, MR = 12;    // plot margins, px
+const NS = "http://www.w3.org/2000/svg";
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+// column index -> chart. Battery % and voltage skip USB rows' meaningless values where noted.
+const C = { t: 0, v: 1, pct: 2, poll: 3, up: 4, cu: 5, at: 6, snr: 7, hops: 8, usb: 9, run: 10 };
+const CHARTS = [
+  { key: "v",    label: "Voltage (V)",        h: 220, get: r => r[C.v], fmt: v => v.toFixed(3), marks: true },
+  { key: "pct",  label: "Battery (%)",        h: 110, get: r => r[C.usb] ? null : r[C.pct], fmt: v => v.toFixed(0), lo: 0, hi: 100 },
+  { key: "up",   label: "Uptime (h)",         h: 100, get: r => r[C.up] == null ? null : r[C.up] / 3600, fmt: v => v.toFixed(1), lo: 0, reboots: true },
+  { key: "cu",   label: "Channel util (%)",   h: 100, get: r => r[C.cu], fmt: v => v.toFixed(2), lo: 0, minHi: 1 },
+  { key: "at",   label: "Air util TX (%)",    h: 100, get: r => r[C.at], fmt: v => v.toFixed(3), lo: 0, minHi: 0.1 },
+  { key: "snr",  label: "SNR (dB)",           h: 100, get: r => r[C.snr], fmt: v => v.toFixed(2) },
+  { key: "hops", label: "Hops away",          h: 70,  get: r => r[C.hops], fmt: v => v.toFixed(0), lo: 0, minHi: 1, dots: true },
+];
+
+let D = null, W = null, follow = true;   // W = {t0, t1} visible window (epoch s); follow = keep the right edge at "now"
+
+const pad2 = n => String(n).padStart(2, "0");
+const local = t => { const d = new Date(t * 1000); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+const fmtT = (t, o) => new Date(t * 1000).toLocaleString("en-US", o);
+const stamp = t => fmtT(t, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const dur = s => s < 3600 ? `${Math.round(s / 60)} min` : s < 172800 ? `${(s / 3600).toFixed(1)} h` : `${(s / 86400).toFixed(1)} d`;
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function niceTicks(lo, hi, n) {
+  if (!(hi > lo)) return [lo];
+  const raw = (hi - lo) / n, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
+  return out;
+}
+const TSTEPS = [600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400, 14 * 86400, 30 * 86400];
+function timeTicks(t0, t1, px) {   // local-midnight-aligned ticks about every 110 px
+  const want = (t1 - t0) / Math.max(1, px / 110), step = TSTEPS.find(s => s >= want) || TSTEPS.at(-1);
+  const d = new Date(t0 * 1000); d.setHours(0, 0, 0, 0);
+  const out = [];
+  if (step >= 86400) {
+    const days = step / 86400;
+    for (; d.getTime() / 1000 <= t1; d.setDate(d.getDate() + days)) if (d.getTime() / 1000 >= t0) out.push([d.getTime() / 1000, true]);
+  } else {
+    for (let t = d.getTime() / 1000; t <= t1; t += step) {
+      const h = new Date(t * 1000);   // re-align across DST changes
+      if (t >= t0) out.push([t, h.getHours() === 0 && h.getMinutes() === 0]);
+    }
+  }
+  return { ticks: out, step };
+}
+
+// raw.githubusercontent.com caches a branch URL for 5 min (query strings don't bust it), so look up
+// the data branch's commit and fetch the file at that commit, which is never stale. The API allows
+// 60 unauthenticated calls an hour, hence the 90 s poll; if it refuses, fall back to the branch URL.
+// ?data=<url> loads another file instead (for testing).
+const OVERRIDE = new URLSearchParams(location.search).get("data");
+let sha = null;
+async function load() {
+  try {
+    let url = OVERRIDE || DATA;
+    if (window.TEST_DATA) { accept(window.TEST_DATA); return; }
+    if (!OVERRIDE) try {
+      const a = await fetch(REF, { cache: "no-store" });
+      if (a.ok) {
+        const s = (await a.json()).object.sha;
+        if (s === sha && D) { render(); return; }
+        sha = s; url = DATA.replace("/data/", `/${s}/`);
+      }
+    } catch (e) { /* fall back to the branch URL */ }
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    accept(await r.json());
+  } catch (e) {
+    $("status").innerHTML = `<span class="err">couldn't load readings (${e.message}); retrying</span>`;
+  }
+}
+function accept(d) {
+  if (d.format !== FORMAT) throw new Error("data format " + (d.format || 1) + ", page expects " + FORMAT + "; refresh in a few minutes");
+  D = d;
+  if (!W) setSpan(3 * 86400); else { if (follow) { const s = W.t1 - W.t0; W = { t0: tEnd() - s, t1: tEnd() }; } render(); }
+}
+
+const tStart = () => D.rows[0][C.t] - 1800;
+const tEnd = () => Math.max(D.rows.at(-1)[C.t], Date.now() / 1000) + 300;
+function setW(t0, t1) {
+  const lo = tStart(), hi = tEnd();
+  let span = Math.min(hi - lo, Math.max(MINSPAN, t1 - t0));
+  t0 = Math.min(Math.max(lo, t0), hi - span);
+  W = { t0, t1: t0 + span };
+  follow = hi - W.t1 < 600;
+  redraw();
+}
+function setSpan(s) { s === "all" ? setW(tStart(), tEnd()) : setW(tEnd() - s, tEnd()); }
+let pending = false;
+function redraw() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; render(); }); } }
+
+function reboots() {   // boot times: uptime fell between consecutive readings
+  const out = [], R = D.rows;
+  for (let i = 1; i < R.length; i++) {
+    const a = R[i - 1][C.up], b = R[i][C.up];
+    if (a != null && b != null && b < a) out.push(R[i][C.t] - b);
+  }
+  return out;
+}
+
+function render() {
+  if (!D) return;
+  const last = D.rows.at(-1), now = Date.now() / 1000;
+  $("status").textContent = `Latest reading ${stamp(last[C.t])} (${dur(Math.max(0, now - last[C.t]))} ago): ` +
+    `${last[C.v].toFixed(3)} V, ${last[C.usb] ? "USB" : last[C.pct] + "%"}, uptime ${dur(last[C.up] || 0)}. ` +
+    `${D.rows.length} readings since ${stamp(D.rows[0][C.t])}.`;
+  if (document.activeElement !== $("from")) $("from").value = local(W.t0);
+  if (document.activeElement !== $("to")) $("to").value = local(W.t1);
+
+  const box = $("charts"), Wpx = box.clientWidth || 800, pw = Wpx - ML - MR;
+  const X = t => ML + (t - W.t0) / (W.t1 - W.t0) * pw;
+  // visible rows, plus one either side so lines run to the edges
+  let i0 = D.rows.findIndex(r => r[C.t] >= W.t0); if (i0 < 0) i0 = D.rows.length; i0 = Math.max(0, i0 - 1);
+  let i1 = D.rows.findIndex(r => r[C.t] > W.t1); if (i1 < 0) i1 = D.rows.length - 1;
+  const vis = D.rows.slice(i0, i1 + 1);
+  const rb = reboots().filter(t => t >= W.t0 && t <= W.t1);
+  const { ticks } = timeTicks(W.t0, W.t1, pw);
+  const line = css("--line"), alt = css("--alt"), grid = css("--grid"), night = css("--night"), fg = css("--fg");
+
+  box.replaceChildren();
+  CHARTS.forEach((ch, k) => {
+    const lastChart = k === CHARTS.length - 1, H = ch.h + (lastChart ? 18 : 0), top = 16, bot = H - (lastChart ? 18 : 4);
+    const svg = el("svg", { class: "chart", width: Wpx, height: H, "data-k": ch.key });
+    box.appendChild(svg);
+    const vals = vis.map(ch.get).filter(v => v != null && isFinite(v));
+    let lo = ch.lo ?? Math.min(...vals), hi = ch.hi ?? Math.max(...vals);
+    if (ch.lo != null && vals.length) hi = ch.hi ?? Math.max(ch.minHi ?? ch.lo + 1e-3, ...vals);
+    if (!vals.length) { lo = ch.lo ?? 0; hi = ch.hi ?? 1; }
+    if (hi - lo < 1e-6) { lo -= 0.5 * (Math.abs(lo) * 0.01 || 1); hi += 0.5 * (Math.abs(hi) * 0.01 || 1); }
+    const padv = (hi - lo) * 0.06; if (ch.lo == null) lo -= padv; if (ch.hi == null) hi += padv;
+    const Y = v => bot - (v - lo) / (hi - lo) * (bot - top);
+    const clipId = "c" + k;
+    el("rect", { x: ML, y: top, width: pw, height: bot - top }, el("clipPath", { id: clipId }, el("defs", {}, svg)));
+    const g = el("g", { "clip-path": `url(#${clipId})` }, svg);
+    for (const [a, b] of D.nights) if (b > W.t0 && a < W.t1) el("rect", { x: X(a), y: top, width: X(b) - X(a), height: bot - top, fill: night }, g);
+    for (const v of niceTicks(lo, hi, Math.max(2, Math.round((bot - top) / 35)))) {
+      el("line", { x1: ML, x2: ML + pw, y1: Y(v), y2: Y(v), stroke: grid, "stroke-width": 1 }, svg);
+      el("text", { x: ML - 4, y: Y(v) + 4, "text-anchor": "end" }, svg).textContent = +v.toFixed(3);
+    }
+    for (const [t, mid] of ticks) el("line", { x1: X(t), x2: X(t), y1: top, y2: bot, stroke: grid, "stroke-width": mid ? 1 : 0.5 }, g);
+    el("text", { x: ML, y: 11 }, svg).textContent = ch.label;
+    // run starts and marks
+    for (const [n, t] of D.run_starts) if (t >= W.t0 && t <= W.t1) {
+      el("line", { x1: X(t), x2: X(t), y1: top, y2: bot, stroke: fg, "stroke-width": 0.5, opacity: 0.5 }, g);
+      if (ch.marks) el("text", { x: X(t) + 3, y: bot - 4 }, g).textContent = "run " + n;
+    }
+    D.marks.forEach(([t, lab], j) => { if (t < W.t0 || t > W.t1) return;
+      el("line", { x1: X(t), x2: X(t), y1: top, y2: bot, stroke: alt, "stroke-width": 1, "stroke-dasharray": "3 3" }, g);
+      if (ch.marks) { const tx = el("text", { x: X(t) + 3, y: top + 11 + (j % 3) * 12, "data-mark": j }, g); tx.textContent = lab;
+        el("title", {}, tx).textContent = stamp(t) + ": " + lab; }
+    });
+    if (ch.reboots) for (const t of rb) el("line", { x1: X(t), x2: X(t), y1: bot - 8, y2: bot, stroke: alt, "stroke-width": 1.5 }, g);
+    // data
+    if (ch.dots) {
+      for (const r of vis) { const v = ch.get(r); if (v != null) el("circle", { cx: X(r[C.t]), cy: Y(v), r: 1.8, fill: line }, g); }
+    } else {
+      let d = "", prev = null, segPts = 0, lastPt = null;
+      const iso = [];
+      for (const r of vis) {
+        const v = ch.get(r);
+        if (v == null || !isFinite(v)) continue;
+        const brk = !prev || r[C.t] - prev > LINE_GAP;
+        if (brk && segPts === 1 && lastPt) iso.push(lastPt);
+        if (brk) segPts = 0;
+        d += (brk ? "M" : "L") + X(r[C.t]).toFixed(1) + "," + Y(v).toFixed(1);
+        segPts++; lastPt = [X(r[C.t]), Y(v)]; prev = r[C.t];
+      }
+      if (segPts === 1 && lastPt) iso.push(lastPt);
+      el("path", { d, fill: "none", stroke: line, "stroke-width": 1.3, "stroke-linejoin": "round" }, g);
+      for (const [x, y] of iso) el("circle", { cx: x, cy: y, r: 1.8, fill: line }, g);
+      if (ch.key === "v") for (const r of vis) {   // USB-powered readings and polls, as dots
+        if (r[C.usb]) el("circle", { cx: X(r[C.t]), cy: Y(r[C.v]), r: 2.2, fill: "none", stroke: alt, "stroke-width": 1 }, g);
+        else if (r[C.poll] && W.t1 - W.t0 < 4 * 86400) el("circle", { cx: X(r[C.t]), cy: Y(r[C.v]), r: 1.6, fill: line }, g);
+      }
+    }
+    el("line", { x1: ML, x2: ML, y1: top, y2: bot, stroke: fg, "stroke-width": 0.5 }, svg);
+    if (lastChart) for (const [t, mid] of ticks) {
+      const lab = mid ? fmtT(t, { month: "short", day: "numeric" }) : fmtT(t, { hour: "numeric", minute: "2-digit" });
+      el("text", { x: X(t), y: H - 4, "text-anchor": "middle" }, svg).textContent = lab;
+    }
+    el("line", { class: "cross", x1: -10, x2: -10, y1: top, y2: bot, stroke: fg, "stroke-width": 0.5, opacity: 0.6 }, svg);
+    hook(svg);
+  });
+  table();
+}
+
+function table() {
+  const rows = D.rows.slice(-20).reverse();
+  $("tbl").innerHTML = "<tr><th>time</th><th>V</th><th>%</th><th>uptime</th><th>ch util</th><th>air tx</th><th>SNR</th><th>hops</th><th>src</th></tr>" +
+    rows.map(r => `<tr><td>${stamp(r[C.t])}</td><td>${r[C.v].toFixed(3)}</td><td>${r[C.usb] ? "USB" : r[C.pct]}</td>` +
+      `<td>${dur(r[C.up] || 0)}</td><td>${r[C.cu] ?? ""}</td><td>${r[C.at] ?? ""}</td><td>${r[C.snr] ?? ""}</td><td>${r[C.hops] ?? ""}</td>` +
+      `<td>${r[C.poll] ? "poll" : "bcast"}</td></tr>`).join("");
+}
+
+function readout(mx) {
+  const pw = $("charts").clientWidth - ML - MR, t = W.t0 + (mx - ML) / pw * (W.t1 - W.t0);
+  let best = null;
+  for (const r of D.rows) if (!best || Math.abs(r[C.t] - t) < Math.abs(best[C.t] - t)) best = r;
+  if (!best || Math.abs(best[C.t] - t) > Math.max(900, (W.t1 - W.t0) / pw * 20)) { $("readout").textContent = ""; return; }
+  const x = ML + (best[C.t] - W.t0) / (W.t1 - W.t0) * pw;
+  document.querySelectorAll(".cross").forEach(l => { l.setAttribute("x1", x); l.setAttribute("x2", x); });
+  $("readout").textContent = `${stamp(best[C.t])}: ${best[C.v].toFixed(3)} V, ${best[C.usb] ? "USB" : best[C.pct] + "%"}, ` +
+    `uptime ${dur(best[C.up] || 0)}, ch util ${best[C.cu]}%, air tx ${best[C.at]}%, SNR ${best[C.snr]} dB, hops ${best[C.hops]}, ` +
+    `${best[C.poll] ? "poll" : "broadcast"}${best[C.run] ? ", run " + best[C.run] : ""}`;
+}
+
+// Zoom and pan, shared by every chart. Ctrl+wheel (also what a trackpad pinch sends) zooms at the
+// pointer; a horizontal swipe or Shift+wheel pans; plain wheel scrolls the page. Drag pans,
+// two-finger pinch zooms, double-click shows everything.
+const pts = new Map(); let drag = null;
+function zoomAt(f, mx) {   // f < 1 zooms in, keeping the time under mx in place
+  const pw = $("charts").clientWidth - ML - MR, span = W.t1 - W.t0;
+  const a = W.t0 + Math.min(1, Math.max(0, (mx - ML) / pw)) * span, ns = span * f;
+  setW(a - (a - W.t0) * ns / span, a - (a - W.t0) * ns / span + ns);
+}
+function gesture(svg) {
+  const xs = [...pts.values()], left = svg.getBoundingClientRect().left, pw = svg.clientWidth - ML - MR;
+  const mid = xs.reduce((s, x) => s + x, 0) / xs.length - left, span = W.t1 - W.t0;
+  drag = { pw, span, mid, d: xs.length > 1 ? Math.abs(xs[0] - xs[1]) : 0, moved: drag ? drag.moved : false,
+           ta: W.t0 + (mid - ML) / pw * span };
+}
+function hook(svg) {
+  svg.addEventListener("wheel", e => {
+    const left = svg.getBoundingClientRect().left;
+    if (e.ctrlKey || e.metaKey) { e.preventDefault(); zoomAt(Math.exp(Math.max(-50, Math.min(50, e.deltaY)) * 0.01), e.clientX - left); }
+    else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
+      e.preventDefault();
+      const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY, s = W.t1 - W.t0;
+      const t0 = W.t0 + dx / (svg.clientWidth - ML - MR) * s; setW(t0, t0 + s);
+    }
+  }, { passive: false });
+  svg.addEventListener("pointerdown", e => { if (e.button) return; pts.set(e.pointerId, e.clientX); gesture(svg); });
+  svg.addEventListener("pointermove", e => {
+    if (!pts.has(e.pointerId) || !drag) { readout(e.clientX - svg.getBoundingClientRect().left); return; }
+    pts.set(e.pointerId, e.clientX);
+    const xs = [...pts.values()], mid = xs.reduce((s, x) => s + x, 0) / xs.length - svg.getBoundingClientRect().left;
+    const ns = xs.length > 1 && drag.d > 0 ? drag.span * drag.d / Math.max(1, Math.abs(xs[0] - xs[1])) : drag.span;
+    if (!drag.moved && Math.abs(mid - drag.mid) < 4 && xs.length < 2) return;
+    if (!drag.moved) { drag.moved = true; svg.setPointerCapture(e.pointerId); svg.classList.add("dragging"); }
+    const t0 = drag.ta - (mid - ML) / drag.pw * ns; setW(t0, t0 + ns);
+  });
+  const up = e => { if (!pts.delete(e.pointerId)) return; if (pts.size) return gesture(svg); drag = null; svg.classList.remove("dragging"); };
+  svg.addEventListener("pointerup", up);
+  svg.addEventListener("pointercancel", up);
+  svg.addEventListener("pointerleave", () => { if (!drag) { $("readout").textContent = ""; document.querySelectorAll(".cross").forEach(l => { l.setAttribute("x1", -10); l.setAttribute("x2", -10); }); } });
+  svg.addEventListener("dblclick", () => setSpan("all"));
+}
+const centre = () => ML + ($("charts").clientWidth - ML - MR) / 2;
+$("zin").addEventListener("click", () => D && zoomAt(0.5, centre()));
+$("zout").addEventListener("click", () => D && zoomAt(2, centre()));
+$("zreset").addEventListener("click", () => D && setSpan("all"));
+document.querySelectorAll("[data-span]").forEach(b => b.addEventListener("click", () => D && setSpan(b.dataset.span === "all" ? "all" : +b.dataset.span)));
+const fromPick = () => { if (!D) return; const a = new Date($("from").value).getTime() / 1000, b = new Date($("to").value).getTime() / 1000;
+  if (isFinite(a) && isFinite(b) && b > a) setW(a, b); };
+$("from").addEventListener("change", fromPick);
+$("to").addEventListener("change", fromPick);
+
+addEventListener("resize", () => D && render());
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => D && render());
+load();
+setInterval(load, 90000);
+setInterval(() => D && render(), 15000);   // keep "x min ago" current between fetches
+</script>
+</body>
+</html>
